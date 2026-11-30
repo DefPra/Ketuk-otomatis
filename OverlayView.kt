@@ -51,16 +51,17 @@ class OverlayView(context: Context) : View(context) {
         canvas.drawCircle(cx, cy, radius, glow)
         canvas.drawCircle(cx, cy, radius, ring)
 
-        val br = radius * 0.5f
-        val bx = cx + radius * 0.75f
-        val by = cy - radius * 0.75f
+        val br = radius * 0.6f
+        val bx = cx + radius * 0.8f
+        val by = cy - radius * 0.8f
         canvas.drawCircle(bx, by, br, badge)
         txt.textSize = br * 1.3f
         canvas.drawText(if (h.count < 0) "?" else h.count.toString(), bx, by + txt.textSize * 0.35f, txt)
     }
 
     companion object {
-        // Ukuran lingkaran sebagai pecahan tinggi layar. Ubah kalau terlalu besar/kecil.
-        const val RING_RADIUS = 0.068f
+        // Ukuran lingkaran sebagai pecahan tinggi layar. Cukup kecil agar berhenti di atas label produk
+        // (label tidak tertutup dan tidak ikut terbaca OCR). Ubah kalau terlalu besar/kecil.
+        const val RING_RADIUS = 0.043f
     }
 }

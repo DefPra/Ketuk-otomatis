@@ -37,7 +37,7 @@ class CaptureService : Service() {
         const val ACTION_STOP = "com.warung.hint.STOP"
         private const val CHANNEL_ID = "warung_hint"
         private const val NOTIF_ID = 7
-        private const val POLL_MS = 30L
+        private const val POLL_MS = 16L
 
         // Area kartu PESANAN (pecahan dari lebar/tinggi layar). Hanya area ini yang dibaca OCR,
         // jadi jauh lebih cepat. Ubah kalau kartu pesanan terpotong.
@@ -54,9 +54,6 @@ class CaptureService : Service() {
         private const val PAN_R_L = 0.71f
         private const val PAN_R_R = 0.90f
 
-        // Cincin overlay ikut tertangkap layar. Sebelum scan rak, cincin disembunyikan dan frame scan
-        // baru diambil setelah jeda singkat ini supaya cincin sudah benar-benar hilang dari tangkapan.
-        private const val RING_SETTLE_MS = 90L
         // Setelah cincin muncul/pindah/hilang, perubahan piksel di rak diabaikan sebentar
         // (kalau tidak, cincin sendiri terbaca sebagai "rak bergerak").
         private const val RING_MUTE_MS = 300L
@@ -65,7 +62,8 @@ class CaptureService : Service() {
     private var projection: MediaProjection? = null
     private var display: VirtualDisplay? = null
     private var reader: ImageReader? = null
-    private var frameBmp: Bitmap? = null
+    private var cardBmp: Bitmap? = null      // dipakai ulang tiap frame (OCR kartu satu per satu)
+    private var cardBytes: ByteArray? = null
     private var curW = 0
     private var curH = 0
 
@@ -83,7 +81,6 @@ class CaptureService : Service() {
 
     // Scan rak hanya jalan kalau diminta: pesanan baru, rak selesai bergerak, atau ukuran layar berubah.
     private var scanRequested = false
-    private var scanNotBefore = 0L
     // Naik setiap posisi lama dibatalkan; hasil scan yang dimulai sebelumnya dibuang.
     private var scanEpoch = 0
 
@@ -176,13 +173,54 @@ class CaptureService : Service() {
         parser.resetSlots()
         scanEpoch++
         motion.reset()
-        if (!firstTime) requestScan(System.currentTimeMillis())
+        if (!firstTime) requestScan()
     }
 
-    private fun cropOf(fb: Bitmap, w: Int, h: Int, l: Float, t: Float, r: Float, b: Float): Bitmap {
-        val x0 = (w * l).toInt()
-        val y0 = (h * t).toInt()
-        return Bitmap.createBitmap(fb, x0, y0, (w * (r - l)).toInt(), (h * (b - t)).toInt())
+    // Salin hanya area yang dibutuhkan langsung dari buffer layar (bukan seluruh frame ±12 MB).
+    private fun copyRows(
+        buf: ByteBuffer, rowStride: Int, pixStride: Int,
+        x0: Int, y0: Int, cw: Int, ch: Int, dst: ByteArray
+    ) {
+        val src = buf.duplicate()
+        val rb = cw * pixStride
+        for (row in 0 until ch) {
+            src.position((y0 + row) * rowStride + x0 * pixStride)
+            src.get(dst, row * rb, rb)
+        }
+    }
+
+    // Potongan baru untuk scan rak (dipakai sekali, di-recycle setelah OCR).
+    private fun cropPanel(
+        buf: ByteBuffer, rowStride: Int, pixStride: Int, iw: Int, ih: Int,
+        l: Float, t: Float, r: Float, b: Float
+    ): Bitmap {
+        val x0 = (iw * l).toInt()
+        val y0 = (ih * t).toInt()
+        val cw = (iw * (r - l)).toInt()
+        val ch = (ih * (b - t)).toInt()
+        val arr = ByteArray(cw * ch * pixStride)
+        copyRows(buf, rowStride, pixStride, x0, y0, cw, ch, arr)
+        val bmp = Bitmap.createBitmap(cw, ch, Bitmap.Config.ARGB_8888)
+        bmp.copyPixelsFromBuffer(ByteBuffer.wrap(arr))
+        return bmp
+    }
+
+    // Potongan kartu pesanan: bitmap dan array dipakai ulang, tanpa alokasi per frame.
+    private fun cropCard(buf: ByteBuffer, rowStride: Int, pixStride: Int, iw: Int, ih: Int): Bitmap {
+        val x0 = (iw * CROP_L).toInt()
+        val y0 = (ih * CROP_T).toInt()
+        val cw = (iw * (CROP_R - CROP_L)).toInt()
+        val ch = (ih * (CROP_B - CROP_T)).toInt()
+        val bmp = cardBmp?.takeIf { it.width == cw && it.height == ch }
+            ?: Bitmap.createBitmap(cw, ch, Bitmap.Config.ARGB_8888).also {
+                cardBmp?.recycle()
+                cardBmp = it
+            }
+        val need = cw * ch * pixStride
+        val arr = cardBytes?.takeIf { it.size == need } ?: ByteArray(need).also { cardBytes = it }
+        copyRows(buf, rowStride, pixStride, x0, y0, cw, ch, arr)
+        bmp.copyPixelsFromBuffer(ByteBuffer.wrap(arr))
+        return bmp
     }
 
     private fun capture() {
@@ -190,11 +228,11 @@ class CaptureService : Service() {
         ensureDisplay(w, h, dpi)
         val now = System.currentTimeMillis()
 
-        // Rak sudah diam ±150 ms sesudah animasi acak: baca ulang posisi, sekali saja.
+        // Rak sudah diam sesudah animasi acak: baca ulang posisi, sekali saja.
         // (Dicek tiap tick, bukan per frame: layar yang diam tidak menghasilkan frame baru.)
         if (motion.settled(now)) {
             parser.resetSlots()
-            requestScan(now)
+            requestScan()
         }
 
         val image = reader?.acquireLatestImage() ?: return
@@ -216,24 +254,16 @@ class CaptureService : Service() {
             }
             if (busy) return   // image ditutup di finally
 
-            scan = scanRequested && now >= scanNotBefore && !motion.moving
+            scan = scanRequested && !motion.moving
 
-            val rowPixels = plane.rowStride / plane.pixelStride
-            val existing = frameBmp
-            val fb: Bitmap =
-                if (existing != null && existing.width == rowPixels && existing.height == image.height) {
-                    existing
-                } else {
-                    existing?.recycle()
-                    Bitmap.createBitmap(rowPixels, image.height, Bitmap.Config.ARGB_8888)
-                        .also { frameBmp = it }
-                }
-            fb.copyPixelsFromBuffer(plane.buffer)
+            val buf = plane.buffer
             if (scan) {
-                leftCrop = cropOf(fb, image.width, image.height, PAN_L_L, PAN_T, PAN_L_R, PAN_B)
-                rightCrop = cropOf(fb, image.width, image.height, PAN_R_L, PAN_T, PAN_R_R, PAN_B)
+                leftCrop = cropPanel(buf, plane.rowStride, plane.pixelStride, image.width, image.height,
+                    PAN_L_L, PAN_T, PAN_L_R, PAN_B)
+                rightCrop = cropPanel(buf, plane.rowStride, plane.pixelStride, image.width, image.height,
+                    PAN_R_L, PAN_T, PAN_R_R, PAN_B)
             } else {
-                cardCrop = cropOf(fb, image.width, image.height, CROP_L, CROP_T, CROP_R, CROP_B)
+                cardCrop = cropCard(buf, plane.rowStride, plane.pixelStride, image.width, image.height)
             }
         } finally {
             image.close()
@@ -252,52 +282,54 @@ class CaptureService : Service() {
                     applyResult(parser.parse(text, w), w, h)
                 }
                 .addOnCompleteListener {
-                    cc.recycle()
-                    busy = false
+                    busy = false   // cardBmp dipakai ulang, jangan di-recycle
                 }
         } else {
             busy = false
         }
     }
 
-    // Minta scan rak. Cincin disembunyikan dulu; frame scan diambil sesudah cincin hilang dari layar.
-    private fun requestScan(now: Long) {
+    // Minta scan rak. Hasil scan yang sedang berjalan dibuang; cincin lama disembunyikan.
+    private fun requestScan() {
+        scanEpoch++
         scanRequested = true
-        scanNotBefore = if (ringPos != null) now + RING_SETTLE_MS else now
         hideRing()
     }
 
-    // Kiri dan kanan dibaca bersamaan. Begitu salah satu selesai dan posisi target ketemu,
-    // lingkaran langsung muncul; panel satunya masih berjalan.
+    // Panel tempat produk target berada dibaca duluan dengan seluruh CPU. Begitu selesai, `busy`
+    // dilepas (pembacaan kartu jalan lagi) dan panel satunya menyusul di recognizerR sambil jalan.
     private fun scanPanels(lc: Bitmap, rc: Bitmap, w: Int, h: Int) {
         val epoch = scanEpoch
         val offY = (h * PAN_T).toInt()
         val offL = (w * PAN_L_L).toInt()
         val offR = (w * PAN_R_L).toInt()
-        var pending = 2
+        val leftFirst = parser.targetIsLeft() != false
+        val b1 = if (leftFirst) lc else rc
+        val o1 = if (leftFirst) offL else offR
+        val b2 = if (leftFirst) rc else lc
+        val o2 = if (leftFirst) offR else offL
 
-        fun ocr(client: TextRecognizer, bmp: Bitmap, offX: Int) {
-            client.process(InputImage.fromBitmap(bmp, 0))
-                .addOnSuccessListener { t ->
-                    if (epoch != scanEpoch) return@addOnSuccessListener   // hasil basi
-                    parser.scanPanel(t, offX, offY, w, h)
-                    showTargetHint(w, h)
+        recognizer.process(InputImage.fromBitmap(b1, 0))
+            .addOnSuccessListener { t ->
+                if (epoch != scanEpoch) return@addOnSuccessListener   // hasil basi
+                parser.scanPanel(t, o1, offY, w, h)
+                showTargetHint(w, h)
+            }
+            .addOnCompleteListener {
+                b1.recycle()
+                busy = false
+                if (epoch != scanEpoch) {
+                    b2.recycle()
+                    return@addOnCompleteListener
                 }
-                .addOnCompleteListener {
-                    bmp.recycle()
-                    pending--
-                    if (pending == 0) busy = false
-                }
-        }
-
-        // Panel tempat produk target berada diantrekan duluan.
-        if (parser.targetIsLeft() != false) {
-            ocr(recognizer, lc, offL)
-            ocr(recognizerR, rc, offR)
-        } else {
-            ocr(recognizerR, rc, offR)
-            ocr(recognizer, lc, offL)
-        }
+                recognizerR.process(InputImage.fromBitmap(b2, 0))
+                    .addOnSuccessListener { t ->
+                        if (epoch != scanEpoch) return@addOnSuccessListener
+                        parser.scanPanel(t, o2, offY, w, h)
+                        showTargetHint(w, h)
+                    }
+                    .addOnCompleteListener { b2.recycle() }
+            }
     }
 
     private fun showTargetHint(w: Int, h: Int) {
@@ -310,8 +342,13 @@ class CaptureService : Service() {
         val now = System.currentTimeMillis()
         if (r.newOrder) {
             // Posisi & known sudah dikosongkan parser. Scan rak sekarang, tanpa menunggu apa pun.
+            requestScan()
+        } else if (r.completed) {
+            // Produk selesai -> rak diacak. Cincin langsung hilang; scan menunggu rak diam.
             scanEpoch++
-            requestScan(now)
+            scanRequested = false
+            motion.expect(now)
+            hideRing()
         }
         if (r.hint != null) {
             lastGoodTime = now
@@ -410,8 +447,8 @@ class CaptureService : Service() {
         display = null
         reader?.close()
         reader = null
-        frameBmp?.recycle()
-        frameBmp = null
+        cardBmp?.recycle()
+        cardBmp = null
         projection?.stop()
         projection = null
         recognizer.close()
@@ -429,7 +466,8 @@ private class RackMotion(private val regions: List<FloatArray>) {
         const val ROWS = 20
         const val PIX_DELTA = 30        // selisih kecerahan (0..255) yang dihitung "berubah"
         const val MOVE_RATIO = 0.02f    // minimal 2% titik sampel berubah = rak bergerak
-        const val STILL_MS = 150L       // rak harus diam selama ini sebelum dianggap selesai
+        const val STILL_MS = 100L       // rak harus diam selama ini sebelum dianggap selesai
+        const val EXPECT_GRACE_MS = 120L // sesudah produk selesai: tunggu animasi acak mulai sebelum menilai "diam"
     }
 
     private val n = COLS * ROWS * regions.size
@@ -444,6 +482,13 @@ private class RackMotion(private val regions: List<FloatArray>) {
 
     fun reset() {
         hasPrev = false
+    }
+
+    // Produk baru selesai: rak PASTI akan diacak. Anggap sedang bergerak; kalau animasi tidak terlihat,
+    // scan tetap jalan setelah masa tunggu singkat.
+    fun expect(now: Long) {
+        moving = true
+        lastMoveAt = now + EXPECT_GRACE_MS
     }
 
     fun mute(until: Long) {

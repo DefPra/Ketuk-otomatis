@@ -19,7 +19,8 @@ class ParseResult(
     val orders: List<Order>,
     val hint: Hint?,
     val sawRows: Boolean,
-    val newOrder: Boolean   // true = pesanan baru terdeteksi; posisi & known sudah dikosongkan
+    val newOrder: Boolean,   // true = pesanan baru terdeteksi; posisi & known sudah dikosongkan
+    val completed: Boolean   // true = target sebelumnya baru selesai; rak akan diacak, posisi sudah dikosongkan
 )
 
 private class Ln(val raw: String, val box: Rect)
@@ -34,7 +35,7 @@ fun normalize(s: String): String = s.lowercase().filter { it in 'a'..'z' }
 // Isi tiap slot (produk apa di mana) DIBACA dari layar, karena susunannya diacak tiap pertandingan.
 val LEFT_X = floatArrayOf(0.152f, 0.238f)
 val RIGHT_X = floatArrayOf(0.759f, 0.844f)
-val ROW_Y = floatArrayOf(0.319f, 0.460f, 0.602f, 0.743f, 0.885f)    // pusat lingkaran
+val ROW_Y = floatArrayOf(0.287f, 0.428f, 0.570f, 0.712f, 0.852f)    // pusat lingkaran = pusat ikon, di atas label
 val LABEL_Y = floatArrayOf(0.344f, 0.486f, 0.628f, 0.769f, 0.911f)  // posisi teks nama produk
 
 // Daftar produk. Kalau ada barang baru di game, tambahkan di sini.
@@ -96,6 +97,8 @@ class OrderParser {
     // Target = baris pertama yang belum selesai pada bacaan kartu terakhir
     private var targetProduct: Product? = null
     private var targetRem = -1
+    private var lastTargetKey: String? = null
+    private var targetMissing = 0   // bacaan berturut-turut di mana baris target tidak terlihat
 
     fun slotCount(): Int = occupant.size
 
@@ -277,6 +280,33 @@ class OrderParser {
             cardGone = false
         }
 
+        // Target sebelumnya selesai (pecahan terbaca penuh, atau barisnya hilang dari kartu):
+        // rak akan diacak, jadi semua posisi tidak berlaku lagi.
+        var completed = false
+        var suppressHint = false
+        if (newOrder) {
+            targetMissing = 0
+        } else if (sorted.isNotEmpty()) {
+            val pk = lastTargetKey
+            if (pk != null) {
+                val cur = rows[pk]
+                if (cur != null && cur.rem != UNKNOWN && cur.rem <= 0) {
+                    completed = true
+                } else if (cur == null) {
+                    targetMissing++
+                    // Bacaan pertama yang hilang: sembunyikan cincin dulu (bisa jadi cuma OCR meleset),
+                    // jangan lompat ke baris berikutnya dengan susunan rak lama.
+                    if (targetMissing >= 2) completed = true else suppressHint = true
+                } else {
+                    targetMissing = 0
+                }
+            }
+            if (completed) {
+                targetMissing = 0
+                resetSlots()
+            }
+        }
+
         val orders = ArrayList<Order>()
         var hint: Hint? = null
         var targetHandled = false
@@ -301,9 +331,10 @@ class OrderParser {
                 targetProduct = r.p
                 targetRem = shown
                 val slot = findSlot(r.p.key)
-                if (slot != null) hint = hintFor(r.p, slot, shown)
+                if (slot != null && !suppressHint) hint = hintFor(r.p, slot, shown)
             }
         }
-        return ParseResult(orders, hint, sorted.isNotEmpty(), newOrder)
+        if (sorted.isNotEmpty() || cardGone) lastTargetKey = targetProduct?.key
+        return ParseResult(orders, hint, sorted.isNotEmpty(), newOrder, completed)
     }
 }
