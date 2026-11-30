@@ -1,0 +1,257 @@
+package com.warung.hint
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.util.DisplayMetrics
+import android.view.Gravity
+import android.view.WindowManager
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+
+class CaptureService : Service() {
+
+    companion object {
+        const val EXTRA_CODE = "code"
+        const val EXTRA_DATA = "data"
+        const val ACTION_STOP = "com.warung.hint.STOP"
+        private const val CHANNEL_ID = "warung_hint"
+        private const val NOTIF_ID = 7
+        private const val INTERVAL_MS = 350L
+    }
+
+    private var projection: MediaProjection? = null
+    private var display: VirtualDisplay? = null
+    private var reader: ImageReader? = null
+    private var curW = 0
+    private var curH = 0
+
+    private lateinit var wm: WindowManager
+    private var overlay: OverlayView? = null
+    private val ui = Handler(Looper.getMainLooper())
+    private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    private val parser = OrderParser()
+    private var busy = false
+    private var running = false
+    private var lastNotifText = ""
+
+    private val tick = object : Runnable {
+        override fun run() {
+            if (!running) return
+            try {
+                capture()
+            } catch (e: Exception) {
+                busy = false
+            }
+            ui.postDelayed(this, INTERVAL_MS)
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        createChannel()
+        val notif = buildNotif("Memantau layar…")
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
+        if (running) return START_NOT_STICKY
+
+        val code = intent?.getIntExtra(EXTRA_CODE, 0) ?: 0
+        @Suppress("DEPRECATION")
+        val data = intent?.getParcelableExtra<Intent>(EXTRA_DATA)
+        if (data == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        projection = mpm.getMediaProjection(code, data)
+        projection?.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() {
+                stopSelf()
+            }
+        }, ui)
+
+        wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        addOverlay()
+        running = true
+        ui.post(tick)
+        return START_NOT_STICKY
+    }
+
+    @Suppress("DEPRECATION")
+    private fun realSize(): Triple<Int, Int, Int> {
+        val m = DisplayMetrics()
+        wm.defaultDisplay.getRealMetrics(m)
+        return Triple(m.widthPixels, m.heightPixels, m.densityDpi)
+    }
+
+    private fun ensureDisplay(w: Int, h: Int, dpi: Int) {
+        if (w == curW && h == curH && display != null) return
+        curW = w
+        curH = h
+        val old = reader
+        val newReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+        reader = newReader
+        if (display == null) {
+            display = projection?.createVirtualDisplay(
+                "warung-hint", w, h, dpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                newReader.surface, null, null
+            )
+        } else {
+            display?.resize(w, h, dpi)
+            display?.surface = newReader.surface
+        }
+        old?.close()
+        parser.reset()
+    }
+
+    private fun capture() {
+        val (w, h, dpi) = realSize()
+        ensureDisplay(w, h, dpi)
+
+        val image = reader?.acquireLatestImage() ?: return
+        if (busy) {
+            image.close()
+            return
+        }
+        val bmp: Bitmap = try {
+            val plane = image.planes[0]
+            val pixelStride = plane.pixelStride
+            val rowPadding = plane.rowStride - pixelStride * image.width
+            val full = Bitmap.createBitmap(
+                image.width + rowPadding / pixelStride, image.height, Bitmap.Config.ARGB_8888
+            )
+            full.copyPixelsFromBuffer(plane.buffer)
+            if (full.width != image.width) {
+                val cropped = Bitmap.createBitmap(full, 0, 0, image.width, image.height)
+                full.recycle()
+                cropped
+            } else {
+                full
+            }
+        } finally {
+            image.close()
+        }
+
+        busy = true
+        val iw = bmp.width
+        val ih = bmp.height
+        recognizer.process(InputImage.fromBitmap(bmp, 0))
+            .addOnSuccessListener { text ->
+                val result = parser.parse(text, iw, ih)
+                overlay?.show(result, iw, ih)
+                updateNotif(result)
+            }
+            .addOnCompleteListener {
+                bmp.recycle()
+                busy = false
+            }
+    }
+
+    private fun addOverlay() {
+        val v = OverlayView(this)
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        )
+        lp.gravity = Gravity.TOP or Gravity.START
+        if (Build.VERSION.SDK_INT >= 30) {
+            lp.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        } else if (Build.VERSION.SDK_INT >= 28) {
+            lp.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+        wm.addView(v, lp)
+        overlay = v
+    }
+
+    private fun createChannel() {
+        val ch = NotificationChannel(CHANNEL_ID, "Warung Hint", NotificationManager.IMPORTANCE_LOW)
+        (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+            .createNotificationChannel(ch)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun buildNotif(text: String): Notification {
+        val stop = PendingIntent.getService(
+            this, 0,
+            Intent(this, CaptureService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        return Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .setContentTitle("Warung Hint aktif")
+            .setContentText(text)
+            .setOngoing(true)
+            .addAction(0, "Berhenti", stop)
+            .build()
+    }
+
+    private fun updateNotif(r: ParseResult) {
+        val text = if (r.orders.isEmpty()) {
+            "Menunggu pesanan…"
+        } else {
+            r.orders.joinToString(", ") { "${it.name} x${it.remaining}" }
+        }
+        if (text == lastNotifText) return
+        lastNotifText = text
+        (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+            .notify(NOTIF_ID, buildNotif(text))
+    }
+
+    override fun onDestroy() {
+        running = false
+        ui.removeCallbacksAndMessages(null)
+        if (::wm.isInitialized) {
+            overlay?.let {
+                try {
+                    wm.removeView(it)
+                } catch (e: Exception) {
+                }
+            }
+        }
+        overlay = null
+        display?.release()
+        display = null
+        reader?.close()
+        reader = null
+        projection?.stop()
+        projection = null
+        recognizer.close()
+        super.onDestroy()
+    }
+}
