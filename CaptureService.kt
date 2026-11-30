@@ -42,6 +42,16 @@ class CaptureService : Service() {
         private const val CROP_R = 0.53f
         private const val CROP_T = 0.47f
         private const val CROP_B = 0.80f
+
+        // Area dua panel produk (dibaca untuk tahu produk apa ada di slot mana).
+        private const val PAN_T = 0.27f
+        private const val PAN_B = 0.96f
+        private const val PAN_L_L = 0.10f
+        private const val PAN_L_R = 0.29f
+        private const val PAN_R_L = 0.71f
+        private const val PAN_R_R = 0.90f
+        private const val SCAN_MIN_GAP_MS = 700L
+        private const val SCAN_EVERY_MS = 4000L
     }
 
     private var projection: MediaProjection? = null
@@ -60,6 +70,8 @@ class CaptureService : Service() {
     private var running = false
     private var lastNotifText = ""
     private var lastGoodTime = 0L
+    private var lastScan = 0L
+    private var needScan = false
 
     private val tick = object : Runnable {
         override fun run() {
@@ -138,6 +150,13 @@ class CaptureService : Service() {
             display?.surface = newReader.surface
         }
         old?.close()
+        parser.resetSlots()
+    }
+
+    private fun cropOf(fb: Bitmap, w: Int, h: Int, l: Float, t: Float, r: Float, b: Float): Bitmap {
+        val x0 = (w * l).toInt()
+        val y0 = (h * t).toInt()
+        return Bitmap.createBitmap(fb, x0, y0, (w * (r - l)).toInt(), (h * (b - t)).toInt())
     }
 
     private fun capture() {
@@ -150,7 +169,14 @@ class CaptureService : Service() {
             return
         }
 
-        val crop: Bitmap = try {
+        val now = System.currentTimeMillis()
+        val scan = (needScan || parser.slotCount() == 0 || now - lastScan > SCAN_EVERY_MS) &&
+            now - lastScan > SCAN_MIN_GAP_MS
+
+        var cardCrop: Bitmap? = null
+        var leftCrop: Bitmap? = null
+        var rightCrop: Bitmap? = null
+        try {
             val plane = image.planes[0]
             val rowPixels = plane.rowStride / plane.pixelStride
             val existing = frameBmp
@@ -163,31 +189,61 @@ class CaptureService : Service() {
                         .also { frameBmp = it }
                 }
             fb.copyPixelsFromBuffer(plane.buffer)
-            val x0 = (image.width * CROP_L).toInt()
-            val y0 = (image.height * CROP_T).toInt()
-            val cw = (image.width * (CROP_R - CROP_L)).toInt()
-            val ch = (image.height * (CROP_B - CROP_T)).toInt()
-            Bitmap.createBitmap(fb, x0, y0, cw, ch)
+            if (scan) {
+                leftCrop = cropOf(fb, image.width, image.height, PAN_L_L, PAN_T, PAN_L_R, PAN_B)
+                rightCrop = cropOf(fb, image.width, image.height, PAN_R_L, PAN_T, PAN_R_R, PAN_B)
+            } else {
+                cardCrop = cropOf(fb, image.width, image.height, CROP_L, CROP_T, CROP_R, CROP_B)
+            }
         } finally {
             image.close()
         }
 
         busy = true
-        recognizer.process(InputImage.fromBitmap(crop, 0))
-            .addOnSuccessListener { text ->
-                applyResult(parser.parse(text, w), w, h)
-            }
+        val lc = leftCrop
+        val rc = rightCrop
+        val cc = cardCrop
+        if (scan && lc != null && rc != null) {
+            lastScan = now
+            scanPanels(lc, rc, w, h)
+        } else if (cc != null) {
+            recognizer.process(InputImage.fromBitmap(cc, 0))
+                .addOnSuccessListener { text ->
+                    applyResult(parser.parse(text, w), w, h)
+                }
+                .addOnCompleteListener {
+                    cc.recycle()
+                    busy = false
+                }
+        } else {
+            busy = false
+        }
+    }
+
+    private fun scanPanels(lc: Bitmap, rc: Bitmap, w: Int, h: Int) {
+        val offY = (h * PAN_T).toInt()
+        val offL = (w * PAN_L_L).toInt()
+        val offR = (w * PAN_R_L).toInt()
+        recognizer.process(InputImage.fromBitmap(lc, 0))
+            .addOnSuccessListener { t -> parser.scanPanel(t, offL, offY, w, h) }
             .addOnCompleteListener {
-                crop.recycle()
-                busy = false
+                lc.recycle()
+                recognizer.process(InputImage.fromBitmap(rc, 0))
+                    .addOnSuccessListener { t -> parser.scanPanel(t, offR, offY, w, h) }
+                    .addOnCompleteListener {
+                        rc.recycle()
+                        needScan = false
+                        busy = false
+                    }
             }
     }
 
     private fun applyResult(r: ParseResult, w: Int, h: Int) {
         val now = System.currentTimeMillis()
+        if (r.needScan) needScan = true
         if (r.hint != null) {
             lastGoodTime = now
-        } else if (!r.sawFraction && now - lastGoodTime < 400) {
+        } else if (!r.sawRows && now - lastGoodTime < 400) {
             // Bacaan gagal sesaat: pertahankan lingkaran terakhir agar tidak berkedip.
             return
         }
@@ -245,7 +301,7 @@ class CaptureService : Service() {
         val text = if (r.orders.isEmpty()) {
             "Menunggu pesanan…"
         } else {
-            r.orders.joinToString(", ") { "${it.name} x${it.remaining}" }
+            r.orders.joinToString(", ") { "${it.name} x${if (it.remaining < 0) "?" else it.remaining.toString()}" }
         }
         if (text == lastNotifText) return
         lastNotifText = text

@@ -56,7 +56,7 @@ class OverlayView(context: Context) : View(context) {
         val by = cy - radius * 0.75f
         canvas.drawCircle(bx, by, br, badge)
         txt.textSize = br * 1.3f
-        canvas.drawText(h.count.toString(), bx, by + txt.textSize * 0.35f, txt)
+        canvas.drawText(if (h.count < 0) "?" else h.count.toString(), bx, by + txt.textSize * 0.35f, txt)
     }
 
     companion object {
