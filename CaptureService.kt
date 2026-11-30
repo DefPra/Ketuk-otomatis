@@ -9,7 +9,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.Matrix
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
@@ -24,10 +26,11 @@ import android.view.Gravity
 import android.view.WindowManager
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
-import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.nio.ByteBuffer
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
 class CaptureService : Service() {
 
@@ -37,14 +40,15 @@ class CaptureService : Service() {
         const val ACTION_STOP = "com.warung.hint.STOP"
         private const val CHANNEL_ID = "warung_hint"
         private const val NOTIF_ID = 7
-        private const val POLL_MS = 16L
+        private const val POLL_MS = 15L
 
-        // Area kartu PESANAN (pecahan dari lebar/tinggi layar). Hanya area ini yang dibaca OCR,
-        // jadi jauh lebih cepat. Ubah kalau kartu pesanan terpotong.
-        private const val CROP_L = 0.30f
-        private const val CROP_R = 0.53f
-        private const val CROP_T = 0.47f
-        private const val CROP_B = 0.80f
+        // Area kartu PESANAN (pecahan dari lebar/tinggi layar). Bagian bawah sengaja panjang
+        // supaya pesanan dengan banyak baris tetap terbaca. Ubah kalau kartu terpotong.
+        private const val CROP_L = 0.325f
+        private const val CROP_R = 0.525f
+        private const val CROP_T = 0.49f
+        private const val CROP_B = 0.95f
+        private const val CARD_SCALE = 0.8f   // perkecil sebelum OCR supaya lebih cepat
 
         // Area dua panel produk (dibaca untuk tahu produk apa ada di slot mana).
         private const val PAN_T = 0.27f
@@ -53,52 +57,41 @@ class CaptureService : Service() {
         private const val PAN_L_R = 0.29f
         private const val PAN_R_L = 0.71f
         private const val PAN_R_R = 0.90f
+        private const val SCAN_MIN_GAP_MS = 400L
+        private const val SCAN_EVERY_MS = 8000L
 
-        // Scan rak membaca potongan kecil tiap label (bukan seluruh panel): jauh lebih sedikit piksel.
-        private const val STRIP_W = 0.080f   // lebar strip, pecahan lebar layar
-        private const val STRIP_H = 0.027f   // tinggi strip, pecahan tinggi layar (di atas label harga)
-        private const val STRIP_GAP = 12     // jarak antar-strip pada gambar gabungan (piksel)
-        // Label target belum terbaca: ulangi scan panel itu dengan gambar diperbesar 2x, lalu 3x.
-        private const val MAX_SCAN_ATTEMPT = 2
-
-        // Setelah cincin muncul/pindah/hilang, perubahan piksel di rak diabaikan sebentar
-        // (kalau tidak, cincin sendiri terbaca sebagai "rak bergerak").
-        private const val RING_MUTE_MS = 300L
+        private const val IGNORE_MS = 450L
     }
 
     private var projection: MediaProjection? = null
     private var display: VirtualDisplay? = null
     private var reader: ImageReader? = null
-    private var cardBmp: Bitmap? = null      // dipakai ulang tiap frame (OCR kartu satu per satu)
-    private var cardBytes: ByteArray? = null
+    private var frameBmp: Bitmap? = null
     private var curW = 0
     private var curH = 0
 
     private lateinit var wm: WindowManager
     private var overlay: OverlayView? = null
     private val ui = Handler(Looper.getMainLooper())
-    // Dua recognizer: panel kiri dan kanan dibaca bersamaan. Pembacaan kartu pakai `recognizer`.
     private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-    private val recognizerR = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     private val parser = OrderParser()
     private var busy = false
     private var running = false
     private var lastNotifText = ""
     private var lastGoodTime = 0L
 
-    // Scan rak hanya jalan kalau diminta: pesanan baru, rak selesai bergerak, atau ukuran layar berubah.
-    private var scanRequested = false
-    private var scanAttempt = 0
-    // Naik setiap posisi lama dibatalkan; hasil scan yang dimulai sebelumnya dibuang.
-    private var scanEpoch = 0
+    // Penjadwalan baca panel
+    private var lastScan = 0L
+    private var lastPeriodic = 0L
+    private var needScanSide = -1
+    private var nextSide = 0
 
-    private val motion = RackMotion(
-        listOf(
-            floatArrayOf(PAN_L_L, PAN_T, PAN_L_R, PAN_B),
-            floatArrayOf(PAN_R_L, PAN_T, PAN_R_R, PAN_B)
-        )
-    )
-    private var ringPos: Pair<Float, Float>? = null
+    // Status pesanan saat ini + pemantau perubahan angka (jalur cepat tanpa OCR)
+    private var cur: List<PendingRow> = emptyList()
+    private var watch: Rect? = null
+    private var prevPatch: IntArray? = null
+    private var ignoreUntil = 0L
+    private var predictNs = 0L
 
     private val tick = object : Runnable {
         override fun run() {
@@ -161,7 +154,6 @@ class CaptureService : Service() {
 
     private fun ensureDisplay(w: Int, h: Int, dpi: Int) {
         if (w == curW && h == curH && display != null) return
-        val firstTime = display == null
         curW = w
         curH = h
         val old = reader
@@ -179,226 +171,219 @@ class CaptureService : Service() {
         }
         old?.close()
         parser.resetSlots()
-        scanEpoch++
-        motion.reset()
-        if (!firstTime) requestScan()
+        cur = emptyList()
+        watch = null
+        prevPatch = null
     }
 
-    // Salin hanya area yang dibutuhkan langsung dari buffer layar (bukan seluruh frame ±12 MB).
-    private fun copyRows(
-        buf: ByteBuffer, rowStride: Int, pixStride: Int,
-        x0: Int, y0: Int, cw: Int, ch: Int, dst: ByteArray, dstOff: Int = 0
-    ) {
-        val src = buf.duplicate()
-        val rb = cw * pixStride
-        for (row in 0 until ch) {
-            src.position((y0 + row) * rowStride + x0 * pixStride)
-            src.get(dst, dstOff + row * rb, rb)
+    private fun cardCrop(fb: Bitmap, w: Int, h: Int): Bitmap {
+        val x0 = (w * CROP_L).toInt()
+        val y0 = (h * CROP_T).toInt()
+        val cw = (w * (CROP_R - CROP_L)).toInt()
+        val ch = (h * (CROP_B - CROP_T)).toInt()
+        val m = Matrix()
+        m.setScale(CARD_SCALE, CARD_SCALE)
+        return Bitmap.createBitmap(fb, x0, y0, cw, ch, m, true)
+    }
+
+    private fun panelCrop(fb: Bitmap, w: Int, h: Int, side: Int): Bitmap {
+        val l = if (side == 0) PAN_L_L else PAN_R_L
+        val r = if (side == 0) PAN_L_R else PAN_R_R
+        val x0 = (w * l).toInt()
+        val y0 = (h * PAN_T).toInt()
+        return Bitmap.createBitmap(fb, x0, y0, (w * (r - l)).toInt(), (h * (PAN_B - PAN_T)).toInt())
+    }
+
+    private fun pickScanSide(now: Long): Int {
+        if (now - lastScan < SCAN_MIN_GAP_MS) return -1
+        if (needScanSide >= 0) return needScanSide
+        if (parser.sideCount(0) == 0) return 0
+        if (parser.sideCount(1) == 0) return 1
+        if (now - lastPeriodic > SCAN_EVERY_MS) {
+            lastPeriodic = now
+            nextSide = 1 - nextSide
+            return nextSide
         }
-    }
-
-    // Gambar gabungan 10 strip label dari satu panel (kolom*5 + baris), dipakai sekali lalu di-recycle.
-    private fun cropStrips(
-        buf: ByteBuffer, rowStride: Int, pixStride: Int, iw: Int, ih: Int,
-        left: Boolean, scale: Int
-    ): Bitmap {
-        val xs = if (left) LEFT_X else RIGHT_X
-        val sw = (iw * STRIP_W).toInt()
-        val sh = (ih * STRIP_H).toInt()
-        val total = 10 * sh + 9 * STRIP_GAP
-        val arr = ByteArray(sw * total * pixStride)
-        var i = 3
-        while (i < arr.size) { arr[i] = 0xFF.toByte(); i += pixStride }   // alpha penuh, celah hitam
-        for (k in 0 until 10) {
-            val cx = (iw * xs[k / 5]).toInt()
-            val cy = (ih * LABEL_Y[k % 5]).toInt()
-            val x0 = (cx - sw / 2).coerceIn(0, iw - sw)
-            val y0 = (cy - sh / 2).coerceIn(0, ih - sh)
-            copyRows(buf, rowStride, pixStride, x0, y0, sw, sh, arr, k * (sh + STRIP_GAP) * sw * pixStride)
-        }
-        val bmp = Bitmap.createBitmap(sw, total, Bitmap.Config.ARGB_8888)
-        bmp.copyPixelsFromBuffer(ByteBuffer.wrap(arr))
-        if (scale <= 1) return bmp
-        val big = Bitmap.createScaledBitmap(bmp, sw * scale, total * scale, true)
-        bmp.recycle()
-        return big
-    }
-
-    // Potongan kartu pesanan: bitmap dan array dipakai ulang, tanpa alokasi per frame.
-    private fun cropCard(buf: ByteBuffer, rowStride: Int, pixStride: Int, iw: Int, ih: Int): Bitmap {
-        val x0 = (iw * CROP_L).toInt()
-        val y0 = (ih * CROP_T).toInt()
-        val cw = (iw * (CROP_R - CROP_L)).toInt()
-        val ch = (ih * (CROP_B - CROP_T)).toInt()
-        val bmp = cardBmp?.takeIf { it.width == cw && it.height == ch }
-            ?: Bitmap.createBitmap(cw, ch, Bitmap.Config.ARGB_8888).also {
-                cardBmp?.recycle()
-                cardBmp = it
-            }
-        val need = cw * ch * pixStride
-        val arr = cardBytes?.takeIf { it.size == need } ?: ByteArray(need).also { cardBytes = it }
-        copyRows(buf, rowStride, pixStride, x0, y0, cw, ch, arr)
-        bmp.copyPixelsFromBuffer(ByteBuffer.wrap(arr))
-        return bmp
+        return -1
     }
 
     private fun capture() {
         val (w, h, dpi) = realSize()
         ensureDisplay(w, h, dpi)
-        val now = System.currentTimeMillis()
-
-        // Rak sudah diam sesudah animasi acak: baca ulang posisi, sekali saja.
-        // (Dicek tiap tick, bukan per frame: layar yang diam tidak menghasilkan frame baru.)
-        if (motion.settled(now)) {
-            parser.resetSlots()
-            requestScan()
-        }
 
         val image = reader?.acquireLatestImage() ?: return
+        val iw = image.width
+        val ih = image.height
+        val nowMs = System.currentTimeMillis()
 
-        var scan = false
-        var cardCrop: Bitmap? = null
-        var firstCrop: Bitmap? = null
-        var secondCrop: Bitmap? = null
-        var firstLeft = true
-        val attempt = scanAttempt
+        var card: Bitmap? = null
+        var panel: Bitmap? = null
+        var scanSide = -1
+        var capNs = 0L
         try {
             val plane = image.planes[0]
-
-            // Deteksi animasi acak selalu jalan, juga saat OCR sedang sibuk.
-            if (motion.feed(plane.buffer, plane.rowStride, plane.pixelStride, image.width, image.height, now)) {
-                // Rak mulai bergerak: semua posisi lama tidak berlaku, scan yang sedang jalan dibuang.
-                scanEpoch++
-                scanRequested = false
-                parser.resetSlots()
-                hideRing()
-            }
-            if (busy) return   // image ditutup di finally
-
-            scan = scanRequested && !motion.moving
-
             val buf = plane.buffer
-            if (scan) {
-                // Panel tempat produk target berada dulu. Panel satunya hanya di percobaan pertama.
-                firstLeft = parser.targetIsLeft() != false
-                firstCrop = cropStrips(buf, plane.rowStride, plane.pixelStride, image.width, image.height,
-                    firstLeft, attempt + 1)
-                if (attempt == 0) {
-                    secondCrop = cropStrips(buf, plane.rowStride, plane.pixelStride, image.width,
-                        image.height, !firstLeft, 1)
+
+            // Jalur cepat: cek apakah angka "x/y" pesanan teratas berubah (tanpa OCR).
+            val wr = watch
+            if (wr != null) checkWatch(buf, plane.rowStride, plane.pixelStride, iw, ih, wr, nowMs)
+
+            if (!busy) {
+                scanSide = pickScanSide(nowMs)
+                val rowPixels = plane.rowStride / plane.pixelStride
+                val existing = frameBmp
+                val fb: Bitmap =
+                    if (existing != null && existing.width == rowPixels && existing.height == ih) {
+                        existing
+                    } else {
+                        existing?.recycle()
+                        Bitmap.createBitmap(rowPixels, ih, Bitmap.Config.ARGB_8888)
+                            .also { frameBmp = it }
+                    }
+                buf.rewind()
+                fb.copyPixelsFromBuffer(buf)
+                capNs = System.nanoTime()
+                if (scanSide >= 0) {
+                    panel = panelCrop(fb, iw, ih, scanSide)
+                } else {
+                    card = cardCrop(fb, iw, ih)
                 }
-            } else {
-                cardCrop = cropCard(buf, plane.rowStride, plane.pixelStride, image.width, image.height)
             }
         } finally {
             image.close()
         }
 
-        busy = true
-        val fc = firstCrop
-        val sc = secondCrop
-        val cc = cardCrop
-        if (scan && fc != null) {
-            scanRequested = false
-            scanPanels(fc, sc, firstLeft, attempt)
-        } else if (cc != null) {
+        val cc = card
+        val pc = panel
+        if (cc != null) {
+            busy = true
+            val cNs = capNs
             recognizer.process(InputImage.fromBitmap(cc, 0))
                 .addOnSuccessListener { text ->
-                    applyResult(parser.parse(text, w), w, h)
+                    // Abaikan hasil dari frame yang diambil sebelum perubahan angka terdeteksi.
+                    if (cNs >= predictNs) {
+                        val res = parser.parse(
+                            text,
+                            (iw * CARD_SCALE).toInt(),
+                            (iw * CROP_L).toInt(),
+                            (ih * CROP_T).toInt(),
+                            CARD_SCALE
+                        )
+                        applyOcr(res)
+                    }
                 }
                 .addOnCompleteListener {
-                    busy = false   // cardBmp dipakai ulang, jangan di-recycle
+                    cc.recycle()
+                    busy = false
                 }
+        } else if (pc != null) {
+            busy = true
+            lastScan = nowMs
+            val side = scanSide
+            val offX = if (side == 0) (iw * PAN_L_L).toInt() else (iw * PAN_R_L).toInt()
+            val offY = (ih * PAN_T).toInt()
+            recognizer.process(InputImage.fromBitmap(pc, 0))
+                .addOnSuccessListener { t -> parser.scanPanel(t, offX, offY, iw, ih) }
+                .addOnCompleteListener {
+                    pc.recycle()
+                    if (needScanSide == side) needScanSide = -1
+                    busy = false
+                }
+        }
+    }
+
+    // Bandingkan piksel kotak angka dengan frame sebelumnya. Kalau berubah banyak, anggap
+    // kamu baru mengetuk: kurangi sisa langsung, tanpa menunggu OCR.
+    private fun checkWatch(
+        buf: ByteBuffer, rowStride: Int, pixStride: Int, iw: Int, ih: Int, r: Rect, nowMs: Long
+    ) {
+        val x0 = max(r.left, 0)
+        val y0 = max(r.top, 0)
+        val x1 = min(r.right, iw)
+        val y1 = min(r.bottom, ih)
+        if (x1 - x0 < 4 || y1 - y0 < 4) return
+        val cols = (x1 - x0 + 1) / 2
+        val rowsN = (y1 - y0 + 1) / 2
+        val patch = IntArray(cols * rowsN)
+        var k = 0
+        var y = y0
+        while (y < y1) {
+            var x = x0
+            while (x < x1) {
+                val idx = y * rowStride + x * pixStride
+                val rr = buf.get(idx).toInt() and 0xFF
+                val gg = buf.get(idx + 1).toInt() and 0xFF
+                val bb = buf.get(idx + 2).toInt() and 0xFF
+                patch[k++] = (rr * 30 + gg * 59 + bb * 11) / 100
+                x += 2
+            }
+            y += 2
+        }
+        val prev = prevPatch
+        prevPatch = patch
+        if (prev == null || prev.size != patch.size) return
+        if (nowMs < ignoreUntil) return
+        var diff = 0
+        for (i in patch.indices) {
+            if (abs(patch[i] - prev[i]) > 40) diff++
+        }
+        if (diff >= max(8, patch.size / 40)) onTap(nowMs)
+    }
+
+    private fun onTap(nowMs: Long) {
+        val first = cur.firstOrNull() ?: return
+        predictNs = System.nanoTime()
+        ignoreUntil = nowMs + IGNORE_MS
+        val rest = cur.drop(1)
+        if (first.rem > 1) {
+            cur = listOf(first.copy(rem = first.rem - 1)) + rest
+            publish(true)
         } else {
-            busy = false
+            cur = rest
+            publish(false)
         }
     }
 
-    // Minta scan rak. Hasil scan yang sedang berjalan dibuang; cincin lama disembunyikan.
-    private fun requestScan() {
-        scanEpoch++
-        scanRequested = true
-        scanAttempt = 0
-        hideRing()
+    // Tampilkan lingkaran untuk pesanan teratas di `cur`.
+    private fun publish(keepWatch: Boolean) {
+        val first = cur.firstOrNull()
+        val hint = if (first != null && first.hasSlot) {
+            Hint(first.name, first.nx, first.ny, first.rem)
+        } else {
+            null
+        }
+        overlay?.show(hint, curW, curH)
+        if (!keepWatch) {
+            watch = null
+            prevPatch = null
+        }
+        updateNotif(cur)
     }
 
-    // Panel target dibaca duluan (gambar kecil = cepat). Begitu selesai, `busy` dilepas supaya pembacaan
-    // kartu jalan lagi; panel satunya menyusul di recognizerR sambil jalan. Kalau label target belum
-    // terbaca, panel itu diulang dengan gambar lebih besar (hasil OCR yang sama tidak akan berubah
-    // kalau gambarnya sama).
-    private fun scanPanels(first: Bitmap, second: Bitmap?, firstLeft: Boolean, attempt: Int) {
-        val epoch = scanEpoch
-        val scale = attempt + 1
-        val sh = (curH * STRIP_H).toInt()
-
-        recognizer.process(InputImage.fromBitmap(first, 0))
-            .addOnSuccessListener { t ->
-                if (epoch != scanEpoch) return@addOnSuccessListener   // hasil basi
-                parser.scanStrips(t, firstLeft, sh, STRIP_GAP, scale)
-                showTargetHint(curW, curH)
-            }
-            .addOnCompleteListener {
-                first.recycle()
-                busy = false
-                if (epoch != scanEpoch) {
-                    second?.recycle()
-                    return@addOnCompleteListener
-                }
-                if (parser.hasTarget() && parser.targetHint() == null && attempt < MAX_SCAN_ATTEMPT) {
-                    scanAttempt = attempt + 1
-                    scanRequested = true
-                }
-                if (second != null) {
-                    recognizerR.process(InputImage.fromBitmap(second, 0))
-                        .addOnSuccessListener { t ->
-                            if (epoch != scanEpoch) return@addOnSuccessListener
-                            parser.scanStrips(t, !firstLeft, sh, STRIP_GAP, 1)
-                            showTargetHint(curW, curH)
-                        }
-                        .addOnCompleteListener { second.recycle() }
-                }
-            }
+    private fun nearRect(a: Rect, b: Rect): Boolean {
+        return abs(a.left - b.left) <= 8 && abs(a.top - b.top) <= 8 &&
+            abs(a.right - b.right) <= 8 && abs(a.bottom - b.bottom) <= 8
     }
 
-    private fun showTargetHint(w: Int, h: Int) {
-        val hint = parser.targetHint() ?: return
-        lastGoodTime = System.currentTimeMillis()
-        showRing(hint, w, h)
-    }
-
-    private fun applyResult(r: ParseResult, w: Int, h: Int) {
+    private fun applyOcr(r: ParseResult) {
         val now = System.currentTimeMillis()
-        if (r.newOrder) {
-            // Posisi & known sudah dikosongkan parser. Scan rak sekarang, tanpa menunggu apa pun.
-            requestScan()
-        } else if (r.completed) {
-            // Produk selesai -> rak diacak. Cincin langsung hilang; scan menunggu rak diam.
-            scanEpoch++
-            scanRequested = false
-            motion.expect(now)
-            hideRing()
-        }
-        if (r.hint != null) {
+        val first = r.pending.firstOrNull()
+        if (first != null) {
             lastGoodTime = now
         } else if (!r.sawRows && now - lastGoodTime < 400) {
             // Bacaan gagal sesaat: pertahankan lingkaran terakhir agar tidak berkedip.
             return
         }
-        showRing(r.hint, w, h)
-        updateNotif(r)
-    }
+        if (r.scanSide >= 0) needScanSide = r.scanSide
+        cur = r.pending
 
-    private fun hideRing() = showRing(null, curW, curH)
-
-    private fun showRing(hint: Hint?, w: Int, h: Int) {
-        val pos = hint?.let { Pair(it.nx, it.ny) }
-        if (pos != ringPos) {
-            ringPos = pos
-            // Cincin muncul/pindah/hilang mengubah piksel rak: jangan dihitung sebagai animasi acak.
-            // Kalau rak memang sedang bergerak, tidak perlu di-mute.
-            if (!motion.moving) motion.mute(System.currentTimeMillis() + RING_MUTE_MS)
+        val nw = first?.watch
+        val old = watch
+        if (nw == null || old == null || !nearRect(nw, old)) {
+            watch = nw
+            prevPatch = null
         }
-        overlay?.show(hint, w, h)
+        publish(true)
     }
 
     private fun addOverlay() {
@@ -447,11 +432,13 @@ class CaptureService : Service() {
             .build()
     }
 
-    private fun updateNotif(r: ParseResult) {
-        val text = if (r.orders.isEmpty()) {
+    private fun updateNotif(rows: List<PendingRow>) {
+        val text = if (rows.isEmpty()) {
             "Menunggu pesanan…"
         } else {
-            r.orders.joinToString(", ") { "${it.name} x${if (it.remaining < 0) "?" else it.remaining.toString()}" }
+            rows.joinToString(", ") {
+                "${it.name} x${if (it.rem < 0) "?" else it.rem.toString()}"
+            }
         }
         if (text == lastNotifText) return
         lastNotifText = text
@@ -475,105 +462,11 @@ class CaptureService : Service() {
         display = null
         reader?.close()
         reader = null
-        cardBmp?.recycle()
-        cardBmp = null
+        frameBmp?.recycle()
+        frameBmp = null
         projection?.stop()
         projection = null
         recognizer.close()
-        recognizerR.close()
         super.onDestroy()
-    }
-}
-
-// Mendeteksi animasi acak: bandingkan sampel piksel kasar di dua panel rak antar-frame.
-// feed() = true saat rak MULAI bergerak. settled() = true sekali saja setelah rak diam stillMs.
-private class RackMotion(private val regions: List<FloatArray>) {
-
-    private companion object {
-        const val COLS = 12
-        const val ROWS = 20
-        const val PIX_DELTA = 30        // selisih kecerahan (0..255) yang dihitung "berubah"
-        const val START_RATIO = 0.15f   // rak diacak = banyak ikon pindah. Ketukan produk (animasi tekan)
-                                        // hanya mengubah satu slot, jadi tidak boleh memicu ini.
-        const val CONT_RATIO = 0.02f    // saat sudah bergerak: perubahan kecil pun masih dihitung bergerak
-        const val MAX_MOVE_MS = 1500L   // batas aman: gerakan terus-menerus tidak boleh memblokir scan selamanya
-        const val STILL_MS = 100L       // rak harus diam selama ini sebelum dianggap selesai
-        const val EXPECT_GRACE_MS = 120L // sesudah produk selesai: tunggu animasi acak mulai sebelum menilai "diam"
-    }
-
-    private val n = COLS * ROWS * regions.size
-    private var prev = IntArray(n)
-    private var cur = IntArray(n)
-    private var hasPrev = false
-    private var lastMoveAt = 0L
-    private var moveStartedAt = 0L
-    private var muteUntil = 0L
-
-    var moving = false
-        private set
-
-    fun reset() {
-        hasPrev = false
-    }
-
-    // Produk baru selesai: rak PASTI akan diacak. Anggap sedang bergerak; kalau animasi tidak terlihat,
-    // scan tetap jalan setelah masa tunggu singkat.
-    fun expect(now: Long) {
-        if (!moving) moveStartedAt = now
-        moving = true
-        lastMoveAt = now + EXPECT_GRACE_MS
-    }
-
-    fun mute(until: Long) {
-        muteUntil = until
-        hasPrev = false
-    }
-
-    fun feed(buf: ByteBuffer, rowStride: Int, pixStride: Int, w: Int, h: Int, now: Long): Boolean {
-        var k = 0
-        for (rg in regions) {
-            for (j in 0 until ROWS) {
-                val y = (h * (rg[1] + (rg[3] - rg[1]) * (j + 0.5f) / ROWS)).toInt()
-                for (i in 0 until COLS) {
-                    val x = (w * (rg[0] + (rg[2] - rg[0]) * (i + 0.5f) / COLS)).toInt()
-                    val o = y * rowStride + x * pixStride
-                    cur[k++] = ((buf.get(o).toInt() and 0xFF) +
-                        (buf.get(o + 1).toInt() and 0xFF) +
-                        (buf.get(o + 2).toInt() and 0xFF)) / 3
-                }
-            }
-        }
-
-        var changed = false
-        if (hasPrev && now >= muteUntil) {
-            var cnt = 0
-            for (i in 0 until n) if (abs(cur[i] - prev[i]) > PIX_DELTA) cnt++
-            val ratio = if (moving) CONT_RATIO else START_RATIO
-            changed = cnt >= (n * ratio).toInt().coerceAtLeast(1)
-        }
-        hasPrev = now >= muteUntil
-        val t = prev
-        prev = cur
-        cur = t
-
-        if (changed) {
-            lastMoveAt = now
-            if (!moving) {
-                moving = true
-                moveStartedAt = now
-                return true
-            }
-        }
-        return false
-    }
-
-    fun settled(now: Long): Boolean {
-        if (moving && now >= muteUntil &&
-            (now - lastMoveAt >= STILL_MS || now - moveStartedAt >= MAX_MOVE_MS)
-        ) {
-            moving = false
-            return true
-        }
-        return false
     }
 }
