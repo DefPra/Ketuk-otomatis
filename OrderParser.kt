@@ -19,7 +19,7 @@ class ParseResult(
     val orders: List<Order>,
     val hint: Hint?,
     val sawRows: Boolean,
-    val needScan: Boolean
+    val newOrder: Boolean   // true = pesanan baru terdeteksi; posisi & known sudah dikosongkan
 )
 
 private class Ln(val raw: String, val box: Rect)
@@ -86,13 +86,45 @@ class OrderParser {
     // slot (0-9 kiri, 10-19 kanan; id = sisi*10 + kolom*5 + baris) -> kunci produk
     private val occupant = HashMap<Int, String>()
     private val known = HashMap<String, Int>()
-    private var missCount = 0
+
+    // Deteksi pesanan baru
+    private var prevKeys = HashSet<String>()   // produk pada kartu pesanan saat ini
+    private var emptyFrames = 0
+    private var cardGone = true                // true = kartu belum terlihat / baru hilang
+    private val goneFrames = 2                 // berapa bacaan kosong berturut-turut = kartu hilang
+
+    // Target = baris pertama yang belum selesai pada bacaan kartu terakhir
+    private var targetProduct: Product? = null
+    private var targetRem = -1
 
     fun slotCount(): Int = occupant.size
 
     fun resetSlots() {
         occupant.clear()
     }
+
+    // Panel tempat produk target berada (null = belum ada target).
+    fun targetIsLeft(): Boolean? = targetProduct?.leftPanel
+
+    // Lingkaran untuk target saat ini, dari posisi slot yang sudah terbaca. null kalau belum ketemu.
+    fun targetHint(): Hint? {
+        val p = targetProduct ?: return null
+        val slot = findSlot(p.key) ?: return null
+        return hintFor(p, slot, targetRem)
+    }
+
+    private fun hintFor(p: Product, slot: Int, rem: Int): Hint {
+        val left = slot < 10
+        val col = (slot % 10) / 5
+        val row = slot % 5
+        val xs = if (left) LEFT_X else RIGHT_X
+        return Hint(p.name, xs[col], ROW_Y[row], rem)
+    }
+
+    // Beda = ada produk baru DAN ada produk lama yang hilang. Kalau cuma bertambah (OCR awal belum
+    // membaca semua baris) atau cuma berkurang (baris selesai dihapus dari kartu), itu pesanan yang sama.
+    private fun isDifferentOrder(keys: Set<String>): Boolean =
+        keys.any { it !in prevKeys } && prevKeys.any { it !in keys }
 
     private fun findSlot(key: String): Int? {
         for ((id, k) in occupant) {
@@ -224,42 +256,54 @@ class OrderParser {
 
         // Urutkan dari baris paling atas di kartu; yang paling atas ditunjuk dulu.
         val sorted = rows.values.sortedBy { it.y }
+
+        // Pesanan baru: kartu muncul lagi setelah hilang, atau daftar produknya beda.
+        // Posisi rak dan known dikosongkan SEBELUM baris dibaca, supaya tidak ada sisa pesanan lama.
+        var newOrder = false
         if (sorted.isEmpty()) {
-            missCount++
-            if (missCount > 10) known.clear()
+            emptyFrames++
+            if (emptyFrames >= goneFrames) cardGone = true
         } else {
-            missCount = 0
+            emptyFrames = 0
+            val keys = rows.keys
+            if (cardGone || isDifferentOrder(keys)) {
+                newOrder = true
+                resetSlots()
+                known.clear()
+                prevKeys = HashSet(keys)
+            } else {
+                prevKeys.addAll(keys)
+            }
+            cardGone = false
         }
 
         val orders = ArrayList<Order>()
         var hint: Hint? = null
-        var needScan = false
         var targetHandled = false
+        targetProduct = null
+        targetRem = -1
 
         for (r in sorted) {
             var rem = r.rem
             if (rem != UNKNOWN) {
                 known[r.p.key] = rem
+                if (rem <= 0) continue   // baru dibaca dari layar: baris ini memang sudah selesai
             } else {
-                rem = known[r.p.key] ?: UNKNOWN
+                // Pecahan tidak terbaca: pakai nilai terakhir, tapi 0 dari cache bukan "selesai".
+                val k = known[r.p.key]
+                rem = if (k != null && k > 0) k else UNKNOWN
             }
-            if (rem != UNKNOWN && rem <= 0) continue   // baris ini sudah selesai
 
-            orders.add(Order(r.p.name, if (rem == UNKNOWN) -1 else rem))
+            val shown = if (rem == UNKNOWN) -1 else rem
+            orders.add(Order(r.p.name, shown))
             if (!targetHandled) {
                 targetHandled = true
+                targetProduct = r.p
+                targetRem = shown
                 val slot = findSlot(r.p.key)
-                if (slot == null) {
-                    needScan = true
-                } else {
-                    val left = slot < 10
-                    val col = (slot % 10) / 5
-                    val row = slot % 5
-                    val xs = if (left) LEFT_X else RIGHT_X
-                    hint = Hint(r.p.name, xs[col], ROW_Y[row], if (rem == UNKNOWN) -1 else rem)
-                }
+                if (slot != null) hint = hintFor(r.p, slot, shown)
             }
         }
-        return ParseResult(orders, hint, sorted.isNotEmpty(), needScan)
+        return ParseResult(orders, hint, sorted.isNotEmpty(), newOrder)
     }
 }

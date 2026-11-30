@@ -24,7 +24,10 @@ import android.view.Gravity
 import android.view.WindowManager
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import java.nio.ByteBuffer
+import kotlin.math.abs
 
 class CaptureService : Service() {
 
@@ -50,8 +53,13 @@ class CaptureService : Service() {
         private const val PAN_L_R = 0.29f
         private const val PAN_R_L = 0.71f
         private const val PAN_R_R = 0.90f
-        private const val SCAN_MIN_GAP_MS = 700L
-        private const val SCAN_EVERY_MS = 4000L
+
+        // Cincin overlay ikut tertangkap layar. Sebelum scan rak, cincin disembunyikan dan frame scan
+        // baru diambil setelah jeda singkat ini supaya cincin sudah benar-benar hilang dari tangkapan.
+        private const val RING_SETTLE_MS = 90L
+        // Setelah cincin muncul/pindah/hilang, perubahan piksel di rak diabaikan sebentar
+        // (kalau tidak, cincin sendiri terbaca sebagai "rak bergerak").
+        private const val RING_MUTE_MS = 300L
     }
 
     private var projection: MediaProjection? = null
@@ -64,14 +72,28 @@ class CaptureService : Service() {
     private lateinit var wm: WindowManager
     private var overlay: OverlayView? = null
     private val ui = Handler(Looper.getMainLooper())
+    // Dua recognizer: panel kiri dan kanan dibaca bersamaan. Pembacaan kartu pakai `recognizer`.
     private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    private val recognizerR = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     private val parser = OrderParser()
     private var busy = false
     private var running = false
     private var lastNotifText = ""
     private var lastGoodTime = 0L
-    private var lastScan = 0L
-    private var needScan = false
+
+    // Scan rak hanya jalan kalau diminta: pesanan baru, rak selesai bergerak, atau ukuran layar berubah.
+    private var scanRequested = false
+    private var scanNotBefore = 0L
+    // Naik setiap posisi lama dibatalkan; hasil scan yang dimulai sebelumnya dibuang.
+    private var scanEpoch = 0
+
+    private val motion = RackMotion(
+        listOf(
+            floatArrayOf(PAN_L_L, PAN_T, PAN_L_R, PAN_B),
+            floatArrayOf(PAN_R_L, PAN_T, PAN_R_R, PAN_B)
+        )
+    )
+    private var ringPos: Pair<Float, Float>? = null
 
     private val tick = object : Runnable {
         override fun run() {
@@ -134,6 +156,7 @@ class CaptureService : Service() {
 
     private fun ensureDisplay(w: Int, h: Int, dpi: Int) {
         if (w == curW && h == curH && display != null) return
+        val firstTime = display == null
         curW = w
         curH = h
         val old = reader
@@ -151,6 +174,9 @@ class CaptureService : Service() {
         }
         old?.close()
         parser.resetSlots()
+        scanEpoch++
+        motion.reset()
+        if (!firstTime) requestScan(System.currentTimeMillis())
     }
 
     private fun cropOf(fb: Bitmap, w: Int, h: Int, l: Float, t: Float, r: Float, b: Float): Bitmap {
@@ -162,22 +188,36 @@ class CaptureService : Service() {
     private fun capture() {
         val (w, h, dpi) = realSize()
         ensureDisplay(w, h, dpi)
+        val now = System.currentTimeMillis()
 
-        val image = reader?.acquireLatestImage() ?: return
-        if (busy) {
-            image.close()
-            return
+        // Rak sudah diam ±150 ms sesudah animasi acak: baca ulang posisi, sekali saja.
+        // (Dicek tiap tick, bukan per frame: layar yang diam tidak menghasilkan frame baru.)
+        if (motion.settled(now)) {
+            parser.resetSlots()
+            requestScan(now)
         }
 
-        val now = System.currentTimeMillis()
-        val scan = (needScan || parser.slotCount() == 0 || now - lastScan > SCAN_EVERY_MS) &&
-            now - lastScan > SCAN_MIN_GAP_MS
+        val image = reader?.acquireLatestImage() ?: return
 
+        var scan = false
         var cardCrop: Bitmap? = null
         var leftCrop: Bitmap? = null
         var rightCrop: Bitmap? = null
         try {
             val plane = image.planes[0]
+
+            // Deteksi animasi acak selalu jalan, juga saat OCR sedang sibuk.
+            if (motion.feed(plane.buffer, plane.rowStride, plane.pixelStride, image.width, image.height, now)) {
+                // Rak mulai bergerak: semua posisi lama tidak berlaku, scan yang sedang jalan dibuang.
+                scanEpoch++
+                scanRequested = false
+                parser.resetSlots()
+                hideRing()
+            }
+            if (busy) return   // image ditutup di finally
+
+            scan = scanRequested && now >= scanNotBefore && !motion.moving
+
             val rowPixels = plane.rowStride / plane.pixelStride
             val existing = frameBmp
             val fb: Bitmap =
@@ -204,7 +244,7 @@ class CaptureService : Service() {
         val rc = rightCrop
         val cc = cardCrop
         if (scan && lc != null && rc != null) {
-            lastScan = now
+            scanRequested = false
             scanPanels(lc, rc, w, h)
         } else if (cc != null) {
             recognizer.process(InputImage.fromBitmap(cc, 0))
@@ -220,35 +260,80 @@ class CaptureService : Service() {
         }
     }
 
+    // Minta scan rak. Cincin disembunyikan dulu; frame scan diambil sesudah cincin hilang dari layar.
+    private fun requestScan(now: Long) {
+        scanRequested = true
+        scanNotBefore = if (ringPos != null) now + RING_SETTLE_MS else now
+        hideRing()
+    }
+
+    // Kiri dan kanan dibaca bersamaan. Begitu salah satu selesai dan posisi target ketemu,
+    // lingkaran langsung muncul; panel satunya masih berjalan.
     private fun scanPanels(lc: Bitmap, rc: Bitmap, w: Int, h: Int) {
+        val epoch = scanEpoch
         val offY = (h * PAN_T).toInt()
         val offL = (w * PAN_L_L).toInt()
         val offR = (w * PAN_R_L).toInt()
-        recognizer.process(InputImage.fromBitmap(lc, 0))
-            .addOnSuccessListener { t -> parser.scanPanel(t, offL, offY, w, h) }
-            .addOnCompleteListener {
-                lc.recycle()
-                recognizer.process(InputImage.fromBitmap(rc, 0))
-                    .addOnSuccessListener { t -> parser.scanPanel(t, offR, offY, w, h) }
-                    .addOnCompleteListener {
-                        rc.recycle()
-                        needScan = false
-                        busy = false
-                    }
-            }
+        var pending = 2
+
+        fun ocr(client: TextRecognizer, bmp: Bitmap, offX: Int) {
+            client.process(InputImage.fromBitmap(bmp, 0))
+                .addOnSuccessListener { t ->
+                    if (epoch != scanEpoch) return@addOnSuccessListener   // hasil basi
+                    parser.scanPanel(t, offX, offY, w, h)
+                    showTargetHint(w, h)
+                }
+                .addOnCompleteListener {
+                    bmp.recycle()
+                    pending--
+                    if (pending == 0) busy = false
+                }
+        }
+
+        // Panel tempat produk target berada diantrekan duluan.
+        if (parser.targetIsLeft() != false) {
+            ocr(recognizer, lc, offL)
+            ocr(recognizerR, rc, offR)
+        } else {
+            ocr(recognizerR, rc, offR)
+            ocr(recognizer, lc, offL)
+        }
+    }
+
+    private fun showTargetHint(w: Int, h: Int) {
+        val hint = parser.targetHint() ?: return
+        lastGoodTime = System.currentTimeMillis()
+        showRing(hint, w, h)
     }
 
     private fun applyResult(r: ParseResult, w: Int, h: Int) {
         val now = System.currentTimeMillis()
-        if (r.needScan) needScan = true
+        if (r.newOrder) {
+            // Posisi & known sudah dikosongkan parser. Scan rak sekarang, tanpa menunggu apa pun.
+            scanEpoch++
+            requestScan(now)
+        }
         if (r.hint != null) {
             lastGoodTime = now
         } else if (!r.sawRows && now - lastGoodTime < 400) {
             // Bacaan gagal sesaat: pertahankan lingkaran terakhir agar tidak berkedip.
             return
         }
-        overlay?.show(r.hint, w, h)
+        showRing(r.hint, w, h)
         updateNotif(r)
+    }
+
+    private fun hideRing() = showRing(null, curW, curH)
+
+    private fun showRing(hint: Hint?, w: Int, h: Int) {
+        val pos = hint?.let { Pair(it.nx, it.ny) }
+        if (pos != ringPos) {
+            ringPos = pos
+            // Cincin muncul/pindah/hilang mengubah piksel rak: jangan dihitung sebagai animasi acak.
+            // Kalau rak memang sedang bergerak, tidak perlu di-mute.
+            if (!motion.moving) motion.mute(System.currentTimeMillis() + RING_MUTE_MS)
+        }
+        overlay?.show(hint, w, h)
     }
 
     private fun addOverlay() {
@@ -330,6 +415,83 @@ class CaptureService : Service() {
         projection?.stop()
         projection = null
         recognizer.close()
+        recognizerR.close()
         super.onDestroy()
+    }
+}
+
+// Mendeteksi animasi acak: bandingkan sampel piksel kasar di dua panel rak antar-frame.
+// feed() = true saat rak MULAI bergerak. settled() = true sekali saja setelah rak diam stillMs.
+private class RackMotion(private val regions: List<FloatArray>) {
+
+    private companion object {
+        const val COLS = 12
+        const val ROWS = 20
+        const val PIX_DELTA = 30        // selisih kecerahan (0..255) yang dihitung "berubah"
+        const val MOVE_RATIO = 0.02f    // minimal 2% titik sampel berubah = rak bergerak
+        const val STILL_MS = 150L       // rak harus diam selama ini sebelum dianggap selesai
+    }
+
+    private val n = COLS * ROWS * regions.size
+    private var prev = IntArray(n)
+    private var cur = IntArray(n)
+    private var hasPrev = false
+    private var lastMoveAt = 0L
+    private var muteUntil = 0L
+
+    var moving = false
+        private set
+
+    fun reset() {
+        hasPrev = false
+    }
+
+    fun mute(until: Long) {
+        muteUntil = until
+        hasPrev = false
+    }
+
+    fun feed(buf: ByteBuffer, rowStride: Int, pixStride: Int, w: Int, h: Int, now: Long): Boolean {
+        var k = 0
+        for (rg in regions) {
+            for (j in 0 until ROWS) {
+                val y = (h * (rg[1] + (rg[3] - rg[1]) * (j + 0.5f) / ROWS)).toInt()
+                for (i in 0 until COLS) {
+                    val x = (w * (rg[0] + (rg[2] - rg[0]) * (i + 0.5f) / COLS)).toInt()
+                    val o = y * rowStride + x * pixStride
+                    cur[k++] = ((buf.get(o).toInt() and 0xFF) +
+                        (buf.get(o + 1).toInt() and 0xFF) +
+                        (buf.get(o + 2).toInt() and 0xFF)) / 3
+                }
+            }
+        }
+
+        var changed = false
+        if (hasPrev && now >= muteUntil) {
+            var cnt = 0
+            for (i in 0 until n) if (abs(cur[i] - prev[i]) > PIX_DELTA) cnt++
+            changed = cnt >= (n * MOVE_RATIO).toInt().coerceAtLeast(1)
+        }
+        hasPrev = now >= muteUntil
+        val t = prev
+        prev = cur
+        cur = t
+
+        if (changed) {
+            lastMoveAt = now
+            if (!moving) {
+                moving = true
+                return true
+            }
+        }
+        return false
+    }
+
+    fun settled(now: Long): Boolean {
+        if (moving && now >= muteUntil && now - lastMoveAt >= STILL_MS) {
+            moving = false
+            return true
+        }
+        return false
     }
 }
