@@ -109,6 +109,8 @@ class OrderParser {
     // Panel tempat produk target berada (null = belum ada target).
     fun targetIsLeft(): Boolean? = targetProduct?.leftPanel
 
+    fun hasTarget(): Boolean = targetProduct != null
+
     // Lingkaran untuk target saat ini, dari posisi slot yang sudah terbaca. null kalau belum ketemu.
     fun targetHint(): Hint? {
         val p = targetProduct ?: return null
@@ -151,31 +153,22 @@ class OrderParser {
         return if (bestScore >= 0.74) best else null
     }
 
-    // Baca nama produk di salah satu panel. offX/offY = posisi potongan di layar penuh.
-    fun scanPanel(text: Text, offX: Int, offY: Int, fullW: Int, fullH: Int) {
+    // Baca label dari gambar "strip": 10 potongan kecil label slot, ditumpuk ke bawah dengan jarak `gap`
+    // (urutan strip k = kolom*5 + baris). Slot ditentukan dari nomor strip, bukan dari tebakan koordinat.
+    // sh, gap = tinggi strip dan jarak antar-strip (piksel, sebelum diperbesar); scale = pembesaran gambar.
+    fun scanStrips(text: Text, left: Boolean, sh: Int, gap: Int, scale: Int) {
+        val pitch = (sh + gap) * scale
         for (b in text.textBlocks) {
             for (l in b.lines) {
                 val box = l.boundingBox ?: continue
                 if (l.text.any { it.isDigit() }) continue
                 val p = matchProduct(l.text) ?: continue
-                val nx = (offX + box.exactCenterX()) / fullW
-                val ny = (offY + box.exactCenterY()) / fullH
-                val left = nx < 0.5f
                 if (p.leftPanel != left) continue
-                val xs = if (left) LEFT_X else RIGHT_X
-                val col = if (abs(nx - xs[0]) <= abs(nx - xs[1])) 0 else 1
-                if (abs(nx - xs[col]) > 0.045f) continue
-                var row = 0
-                var bd = 9f
-                for (r in 0..4) {
-                    val d = abs(ny - LABEL_Y[r])
-                    if (d < bd) {
-                        bd = d
-                        row = r
-                    }
-                }
-                if (bd > 0.045f) continue
-                val id = (if (left) 0 else 10) + col * 5 + row
+                val cy = box.exactCenterY()
+                val k = (cy / pitch).toInt()
+                if (k !in 0..9) continue
+                if (cy - k * pitch > sh * scale) continue   // baris jatuh di celah antar-strip
+                val id = (if (left) 0 else 10) + k
                 occupant.entries.removeAll { it.value == p.key && it.key != id }
                 occupant[id] = p.key
             }
