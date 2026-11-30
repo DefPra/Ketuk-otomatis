@@ -38,6 +38,7 @@ class CaptureService : Service() {
         const val EXTRA_CODE = "code"
         const val EXTRA_DATA = "data"
         const val ACTION_STOP = "com.warung.hint.STOP"
+        const val ACTION_TOGGLE = "com.warung.hint.TOGGLE_AUTO"
         private const val CHANNEL_ID = "warung_hint"
         private const val NOTIF_ID = 7
         private const val POLL_MS = 15L
@@ -61,6 +62,12 @@ class CaptureService : Service() {
         private const val SCAN_EVERY_MS = 8000L
 
         private const val IGNORE_MS = 450L
+        private const val IGNORE_AUTO_MS = 120L
+
+        // Ketuk otomatis
+        private const val TAP_DY = -0.026f       // geser titik ketuk ke tengah ikon (pecahan tinggi layar)
+        private const val TAP_GAP_MS = 100L      // jeda minimum antar ketukan
+        private const val TAP_TIMEOUT_MS = 800L  // tunggu angka berubah sebelum mengetuk ulang
     }
 
     private var projection: MediaProjection? = null
@@ -93,6 +100,15 @@ class CaptureService : Service() {
     private var ignoreUntil = 0L
     private var predictNs = 0L
 
+    // Status ketuk otomatis
+    private var awaiting = false
+    private var awaitName = ""
+    private var awaitRem = 0
+    private var lastTapMs = 0L
+    private var failCount = 0
+    private var blockedName = ""
+    private var blockedRem = -2
+
     private val tick = object : Runnable {
         override fun run() {
             if (!running) return
@@ -100,6 +116,10 @@ class CaptureService : Service() {
                 capture()
             } catch (e: Exception) {
                 busy = false
+            }
+            try {
+                autoStep()
+            } catch (e: Exception) {
             }
             ui.postDelayed(this, POLL_MS)
         }
@@ -112,6 +132,13 @@ class CaptureService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        if (intent?.action == ACTION_TOGGLE) {
+            AutoPrefs.set(this, !AutoPrefs.enabled)
+            resetAuto()
+            lastNotifText = ""
+            updateNotif(cur)
+            return START_NOT_STICKY
+        }
 
         createChannel()
         val notif = buildNotif("Memantau layar…")
@@ -121,6 +148,7 @@ class CaptureService : Service() {
             startForeground(NOTIF_ID, notif)
         }
         if (running) return START_NOT_STICKY
+        AutoPrefs.load(this)
 
         val code = intent?.getIntExtra(EXTRA_CODE, 0) ?: 0
         @Suppress("DEPRECATION")
@@ -333,7 +361,7 @@ class CaptureService : Service() {
     private fun onTap(nowMs: Long) {
         val first = cur.firstOrNull() ?: return
         predictNs = System.nanoTime()
-        ignoreUntil = nowMs + IGNORE_MS
+        ignoreUntil = nowMs + (if (autoOn()) IGNORE_AUTO_MS else IGNORE_MS)
         val rest = cur.drop(1)
         if (first.rem > 1) {
             cur = listOf(first.copy(rem = first.rem - 1)) + rest
@@ -416,32 +444,98 @@ class CaptureService : Service() {
             .createNotificationChannel(ch)
     }
 
+    private fun autoOn(): Boolean = AutoPrefs.enabled
+
+    private fun resetAuto() {
+        awaiting = false
+        failCount = 0
+        blockedName = ""
+        blockedRem = -2
+    }
+
+    // Ketuk otomatis: ketuk produk yang sedang disorot, tunggu angkanya berkurang, ulangi.
+    private fun autoStep() {
+        if (!autoOn()) {
+            awaiting = false
+            return
+        }
+        val svc = AutoTapService.instance ?: return
+        val first = cur.firstOrNull()
+        if (first == null) {
+            awaiting = false
+            failCount = 0
+            return
+        }
+        if (!first.hasSlot || first.rem < 1) return
+        if (first.name == blockedName && first.rem == blockedRem) return
+
+        val now = System.currentTimeMillis()
+        // Hanya mengetuk kalau kartu pesanan baru saja terbaca (supaya tidak mengetuk aplikasi lain).
+        if (now - lastGoodTime > 1000) return
+        if (awaiting) {
+            if (first.name != awaitName || first.rem != awaitRem) {
+                // Angka berubah: ketukan sebelumnya berhasil.
+                awaiting = false
+                failCount = 0
+            } else if (now - lastTapMs > TAP_TIMEOUT_MS) {
+                awaiting = false
+                failCount++
+                if (failCount >= 3) {
+                    // 3 ketukan tanpa efek: berhenti di kondisi ini supaya tidak mengetuk sembarangan.
+                    blockedName = first.name
+                    blockedRem = first.rem
+                    failCount = 0
+                    return
+                }
+            } else {
+                return
+            }
+        }
+        if (now - lastTapMs < TAP_GAP_MS) return
+
+        val x = first.nx * curW
+        val y = (first.ny + TAP_DY) * curH
+        svc.tapAt(x, y)
+        awaiting = true
+        awaitName = first.name
+        awaitRem = first.rem
+        lastTapMs = now
+    }
+
     @Suppress("DEPRECATION")
     private fun buildNotif(text: String): Notification {
+        val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         val stop = PendingIntent.getService(
             this, 0,
-            Intent(this, CaptureService::class.java).setAction(ACTION_STOP),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            Intent(this, CaptureService::class.java).setAction(ACTION_STOP), flags
         )
+        val toggle = PendingIntent.getService(
+            this, 1,
+            Intent(this, CaptureService::class.java).setAction(ACTION_TOGGLE), flags
+        )
+        val auto = autoOn()
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_view)
-            .setContentTitle("Warung Hint aktif")
+            .setContentTitle(if (auto) "Warung Hint aktif (AUTO KLIK)" else "Warung Hint aktif")
             .setContentText(text)
             .setOngoing(true)
+            .addAction(0, if (auto) "Matikan auto" else "Nyalakan auto", toggle)
             .addAction(0, "Berhenti", stop)
             .build()
     }
 
     private fun updateNotif(rows: List<PendingRow>) {
-        val text = if (rows.isEmpty()) {
+        var text = if (rows.isEmpty()) {
             "Menunggu pesanan…"
         } else {
             rows.joinToString(", ") {
                 "${it.name} x${if (it.rem < 0) "?" else it.rem.toString()}"
             }
         }
-        if (text == lastNotifText) return
-        lastNotifText = text
+        if (autoOn() && AutoTapService.instance == null) text += " · aksesibilitas belum aktif"
+        val key = text + autoOn()
+        if (key == lastNotifText) return
+        lastNotifText = key
         (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
             .notify(NOTIF_ID, buildNotif(text))
     }

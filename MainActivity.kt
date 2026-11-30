@@ -12,6 +12,7 @@ import android.os.Bundle
 import android.provider.Settings
 import android.view.Gravity
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -20,6 +21,7 @@ class MainActivity : Activity() {
 
     private val reqProjection = 1001
     private val reqNotif = 1002
+    private lateinit var status: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -32,10 +34,27 @@ class MainActivity : Activity() {
 
         val info = TextView(this)
         info.text = "Warung Hint\n\nTekan MULAI, beri izin, lalu buka game (mode latihan). " +
-            "Lingkaran kuning akan muncul di barang yang harus diketuk, " +
-            "dengan angka jumlah yang masih kurang."
+            "Lingkaran kuning menunjuk barang yang harus diketuk, dengan angka sisa jumlahnya."
         info.textSize = 16f
         info.gravity = Gravity.CENTER
+
+        status = TextView(this)
+        status.gravity = Gravity.CENTER
+        status.setPadding(0, pad / 2, 0, pad / 2)
+
+        AutoPrefs.load(this)
+        val autoCheck = CheckBox(this)
+        autoCheck.text = "Ketuk otomatis (hanya mode latihan)"
+        autoCheck.isChecked = AutoPrefs.enabled
+        autoCheck.setOnCheckedChangeListener { _, checked ->
+            AutoPrefs.set(this, checked)
+        }
+
+        val accBtn = Button(this)
+        accBtn.text = "BUKA PENGATURAN AKSESIBILITAS"
+        accBtn.setOnClickListener {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }
 
         val startBtn = Button(this)
         startBtn.text = "MULAI"
@@ -49,9 +68,21 @@ class MainActivity : Activity() {
         }
 
         root.addView(info)
+        root.addView(status)
+        root.addView(autoCheck)
+        root.addView(accBtn)
         root.addView(startBtn)
         root.addView(stopBtn)
         setContentView(root)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        status.text = if (AutoTapService.instance != null) {
+            "Aksesibilitas: AKTIF (ketuk otomatis siap)"
+        } else {
+            "Aksesibilitas: belum aktif (hanya perlu untuk ketuk otomatis)"
+        }
     }
 
     private fun start() {
