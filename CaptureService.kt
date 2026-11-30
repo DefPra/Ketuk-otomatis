@@ -34,12 +34,20 @@ class CaptureService : Service() {
         const val ACTION_STOP = "com.warung.hint.STOP"
         private const val CHANNEL_ID = "warung_hint"
         private const val NOTIF_ID = 7
-        private const val INTERVAL_MS = 350L
+        private const val POLL_MS = 30L
+
+        // Area kartu PESANAN (pecahan dari lebar/tinggi layar). Hanya area ini yang dibaca OCR,
+        // jadi jauh lebih cepat. Ubah kalau kartu pesanan terpotong.
+        private const val CROP_L = 0.30f
+        private const val CROP_R = 0.53f
+        private const val CROP_T = 0.47f
+        private const val CROP_B = 0.80f
     }
 
     private var projection: MediaProjection? = null
     private var display: VirtualDisplay? = null
     private var reader: ImageReader? = null
+    private var frameBmp: Bitmap? = null
     private var curW = 0
     private var curH = 0
 
@@ -51,6 +59,7 @@ class CaptureService : Service() {
     private var busy = false
     private var running = false
     private var lastNotifText = ""
+    private var lastGoodTime = 0L
 
     private val tick = object : Runnable {
         override fun run() {
@@ -60,7 +69,7 @@ class CaptureService : Service() {
             } catch (e: Exception) {
                 busy = false
             }
-            ui.postDelayed(this, INTERVAL_MS)
+            ui.postDelayed(this, POLL_MS)
         }
     }
 
@@ -129,7 +138,6 @@ class CaptureService : Service() {
             display?.surface = newReader.surface
         }
         old?.close()
-        parser.reset()
     }
 
     private fun capture() {
@@ -141,38 +149,50 @@ class CaptureService : Service() {
             image.close()
             return
         }
-        val bmp: Bitmap = try {
+
+        val crop: Bitmap = try {
             val plane = image.planes[0]
-            val pixelStride = plane.pixelStride
-            val rowPadding = plane.rowStride - pixelStride * image.width
-            val full = Bitmap.createBitmap(
-                image.width + rowPadding / pixelStride, image.height, Bitmap.Config.ARGB_8888
-            )
-            full.copyPixelsFromBuffer(plane.buffer)
-            if (full.width != image.width) {
-                val cropped = Bitmap.createBitmap(full, 0, 0, image.width, image.height)
-                full.recycle()
-                cropped
-            } else {
-                full
-            }
+            val rowPixels = plane.rowStride / plane.pixelStride
+            val existing = frameBmp
+            val fb: Bitmap =
+                if (existing != null && existing.width == rowPixels && existing.height == image.height) {
+                    existing
+                } else {
+                    existing?.recycle()
+                    Bitmap.createBitmap(rowPixels, image.height, Bitmap.Config.ARGB_8888)
+                        .also { frameBmp = it }
+                }
+            fb.copyPixelsFromBuffer(plane.buffer)
+            val x0 = (image.width * CROP_L).toInt()
+            val y0 = (image.height * CROP_T).toInt()
+            val cw = (image.width * (CROP_R - CROP_L)).toInt()
+            val ch = (image.height * (CROP_B - CROP_T)).toInt()
+            Bitmap.createBitmap(fb, x0, y0, cw, ch)
         } finally {
             image.close()
         }
 
         busy = true
-        val iw = bmp.width
-        val ih = bmp.height
-        recognizer.process(InputImage.fromBitmap(bmp, 0))
+        recognizer.process(InputImage.fromBitmap(crop, 0))
             .addOnSuccessListener { text ->
-                val result = parser.parse(text, iw, ih)
-                overlay?.show(result, iw, ih)
-                updateNotif(result)
+                applyResult(parser.parse(text, w), w, h)
             }
             .addOnCompleteListener {
-                bmp.recycle()
+                crop.recycle()
                 busy = false
             }
+    }
+
+    private fun applyResult(r: ParseResult, w: Int, h: Int) {
+        val now = System.currentTimeMillis()
+        if (r.hint != null) {
+            lastGoodTime = now
+        } else if (!r.sawFraction && now - lastGoodTime < 400) {
+            // Bacaan gagal sesaat: pertahankan lingkaran terakhir agar tidak berkedip.
+            return
+        }
+        overlay?.show(r.hint, w, h)
+        updateNotif(r)
     }
 
     private fun addOverlay() {
@@ -249,6 +269,8 @@ class CaptureService : Service() {
         display = null
         reader?.close()
         reader = null
+        frameBmp?.recycle()
+        frameBmp = null
         projection?.stop()
         projection = null
         recognizer.close()
